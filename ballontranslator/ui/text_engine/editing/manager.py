@@ -27,7 +27,6 @@ from .commands import (
     PageReplaceAllCommand,
     PageReplaceOneCommand,
     ReshapeItemCommand,
-    ResetAngleCommand,
     RotateItemCommand,
     SqueezeCommand,
     TextEditCommand,
@@ -38,7 +37,7 @@ from ..formatting.panel import FontFormatPanel
 from ballontranslator.utils.config import pcfg
 from ballontranslator.utils import shared
 from ballontranslator.utils.imgproc_utils import extract_ballon_region, get_block_mask
-from ballontranslator.utils.text_processing import seg_text, is_cjk
+from ballontranslator.utils.text_processing import half_len, seg_text, is_cjk
 from ballontranslator.utils.text_layout import layout_text
 
 
@@ -717,7 +716,7 @@ class SceneTextManager(QObject):
 
     def onTextBlkItemHoverEnter(self, blk_id: int) -> None:
         bubble = self.txtblkShapeControl.bubble_control
-        if self.is_editting() or bubble.dragging or bubble.hasFocus():
+        if self.is_editting() or self.txtblkShapeControl.rotating or bubble.dragging or bubble.hasFocus():
             return
         blk_item = self.textblk_item_list[blk_id]
         if (
@@ -760,15 +759,11 @@ class SceneTextManager(QObject):
             ReshapeItemCommand(item)
         )
 
-    def onTextBlkItemRotated(self, new_angle: float):
-        blk_item = self.txtblkShapeControl.blk_item
-        if blk_item:
-            self.canvas.push_undo_command(
-                RotateItemCommand(
-                    blk_item,
-                    new_angle,
-                )
-            )
+    def onTextBlkItemRotated(self, new_angle: float) -> None:
+        item = self.sender()
+        if isinstance(item, TextBlkItem):
+            before = self.txtblkShapeControl.rotationUndoAngle(item)
+            self.canvas.push_undo_command(RotateItemCommand([(item, before)], new_angle))
 
     def onDeleteBlkItems(self, mode: int) -> None:
         # Recovery masks and undo rectangles must use committed geometry;
@@ -845,11 +840,10 @@ class SceneTextManager(QObject):
 
     def onResetAngle(self) -> None:
         self.formatpanel.resolve_text_transform_edits_for_history_change()
-        selected_blks = self.canvas.selected_text_items()
-        if len(selected_blks) > 0:
-            self.canvas.push_undo_command(
-                ResetAngleCommand(selected_blks)
-            )
+        before = [(item, angle) for item in self.canvas.selected_text_items()
+                  if (angle := item.rotation()) != 0]
+        if before:
+            self.canvas.push_undo_command(RotateItemCommand(before, 0))
 
     def onSqueezeBlk(self) -> None:
         self.formatpanel.resolve_text_transform_edits_for_history_change()
@@ -1067,23 +1061,29 @@ class SceneTextManager(QObject):
         cursor = blkitem.textCursor()
         cpos = 0
         ranges = _grapheme_ranges(new_text)
-        blkitem.layout.relayout_on_changed = False
-        blkitem.repaint_on_changed = False
-        for (start, end), fmt in zip(_grapheme_ranges(text), char_fmts):
-            original = _utf16_slice(text, start, end - start)
-            if not original.strip():
-                continue
-            while cpos < len(ranges):
-                first, last = ranges[cpos]
-                cpos += 1
-                if _utf16_slice(new_text, first, last - first) == original:
-                    cursor.setPosition(first)
-                    cursor.setPosition(last, QTextCursor.MoveMode.KeepAnchor)
-                    cursor.setCharFormat(fmt)
-                    break
-        blkitem.repaint_on_changed = True
-        blkitem.layout.relayout_on_changed = True
-        blkitem.layout.reLayout()
+        layout = blkitem.layout
+        relayout, repaint = layout.relayout_on_changed, blkitem.repaint_on_changed
+        layout.relayout_on_changed = blkitem.repaint_on_changed = False
+        try:
+            for (start, end), fmt in zip(_grapheme_ranges(text), char_fmts):
+                original = _utf16_slice(text, start, end - start)
+                if not original.strip():
+                    continue
+                while cpos < len(ranges):
+                    first, last = ranges[cpos]
+                    cpos += 1
+                    fitted = _utf16_slice(new_text, first, last - first)
+                    # Segmentation can narrow punctuation. Match its style while keeping the fitted text.
+                    if fitted == original or fitted == half_len(original):
+                        cursor.setPosition(first)
+                        cursor.setPosition(last, QTextCursor.MoveMode.KeepAnchor)
+                        cursor.setCharFormat(fmt)
+                        break
+        finally:
+            layout.relayout_on_changed, blkitem.repaint_on_changed = relayout, repaint
+        # The undo command defers Qt's documentChanged until after squeezing.
+        # New paragraphs and rich-text runs need current metrics before placement.
+        layout.reLayoutEverything()
         blkitem.repaint_background()
 
     def onEndCreateTextBlock(self, rect: QRectF):
@@ -1318,7 +1318,7 @@ class SceneTextManager(QObject):
             cl.sort(key=lambda x: x.idx)
 
     def updateTextBlkList(self) -> None:
-        self.canvas.txtblkShapeControl.bubble_control.cancel_drag()
+        self.canvas.txtblkShapeControl.cancelDrag()
         self.canvas.text_move_session.cancel()
         cbl = self.imgtrans_proj.current_block_list()
         if cbl is None:
